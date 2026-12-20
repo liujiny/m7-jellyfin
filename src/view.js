@@ -470,6 +470,7 @@ class View {
     var defaultSubtitleSource = 'Jellyfin';
     var subtitles = [];
     var extSubtitles = [];
+    var bitmapSubtitles = [];
     var directPlay = null;
 
     var sources = media.MediaSources ?? [];
@@ -485,21 +486,30 @@ class View {
           }
           // Only expose text subtitles to Jellyfin's Stream.srt/ass endpoint;
           // bitmap subtitles (PGS/VobSub) return HTTP 400 if requested as SRT/ASS
-          // and are decoded natively by Movian during Direct Play.
-          if (stream.Type === 'Subtitle' && stream.IsTextSubtitleStream) {
-            let subtitleParams = utils.paramsToString({
-              ApiKey: service.access_token
-            });
+          // and are decoded natively by Movian during Direct Play (or burned-in during HLS).
+          if (stream.Type === 'Subtitle') {
             let subIdx = typeof stream.Index !== 'undefined' ? stream.Index : j;
-            let subObj = {
-              title: stream.DisplayTitle || stream.Title,
-              url: `${this.api.host}/Videos/${id}/${source.Id}/Subtitles/${subIdx}/Stream.${service.subtitle_format || 'srt'}?${subtitleParams}`,
-              language: stream.Language,
-              source: defaultSubtitleSource,
-            };
-            subtitles.push(subObj);
-            if (stream.IsExternal) {
-              extSubtitles.push(subObj);
+            if (stream.IsTextSubtitleStream) {
+              let subtitleParams = utils.paramsToString({
+                ApiKey: service.access_token
+              });
+              let subObj = {
+                title: stream.DisplayTitle || stream.Title,
+                url: `${this.api.host}/Videos/${id}/${source.Id}/Subtitles/${subIdx}/Stream.${service.subtitle_format || 'srt'}?${subtitleParams}`,
+                language: stream.Language,
+                source: defaultSubtitleSource,
+              };
+              subtitles.push(subObj);
+              if (stream.IsExternal) {
+                extSubtitles.push(subObj);
+              }
+            } else {
+              bitmapSubtitles.push({
+                index: subIdx,
+                language: (stream.Language || '').toLowerCase(),
+                title: (stream.DisplayTitle || stream.Title || '').toLowerCase(),
+                isDefault: !!stream.IsDefault,
+              });
             }
           }
         });
@@ -570,6 +580,31 @@ class View {
       atrack = parseInt(atrack);
       if (atrack > 0)
         params.AudioStreamIndex = atrack;
+
+      // When transcoding (e.g. 4K Blu-ray -> 1080p HLS) and only bitmap subtitles
+      // (PGS/VobSub) exist, have Jellyfin burn in the preferred Chinese/default subtitle.
+      if (subtitles.length === 0 && bitmapSubtitles.length > 0) {
+        var bestSub = null;
+        var bestScore = -1;
+        bitmapSubtitles.forEach((bs) => {
+          var score = 0;
+          var isZh = bs.language === 'zho' || bs.language === 'chi' || bs.language === 'zh'
+            || bs.language === 'chs' || bs.language === 'cht'
+            || bs.title.indexOf('中文') > -1 || bs.title.indexOf('简') > -1
+            || bs.title.indexOf('繁') > -1 || bs.title.indexOf('chinese') > -1;
+          if (isZh) score += 10;
+          if (bs.title.indexOf('简') > -1 || bs.title.indexOf('simplified') > -1) score += 3;
+          if (bs.isDefault) score += 2;
+          if (score > bestScore) {
+            bestScore = score;
+            bestSub = bs;
+          }
+        });
+        if (bestSub !== null) {
+          params.SubtitleStreamIndex = bestSub.index;
+          params.SubtitleMethod = 'Encode';
+        }
+      }
 
       // Video won't be shown on PS3 if resolution is higher than 1080p
       if (Utils.isPS3()) {
