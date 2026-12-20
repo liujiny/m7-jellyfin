@@ -469,86 +469,131 @@ class View {
     var bitrate = 5616000; // 1080p
     var defaultSubtitleSource = 'Jellyfin';
     var subtitles = [];
+    var extSubtitles = [];
+    var directPlay = null;
 
     var sources = media.MediaSources ?? [];
     sources.forEach((source) => {
       if (source.VideoType == "VideoFile") {
         bitrate = source.Bitrate;
 
+        var videoStream = null;
         var streams = source.MediaStreams ?? [];
         streams.forEach((stream, j) => {
-          if (stream.Type === 'Subtitle') {
+          if (stream.Type === 'Video' && !videoStream) {
+            videoStream = stream;
+          }
+          // Only expose text subtitles to Jellyfin's Stream.srt/ass endpoint;
+          // bitmap subtitles (PGS/VobSub) return HTTP 400 if requested as SRT/ASS
+          // and are decoded natively by Movian during Direct Play.
+          if (stream.Type === 'Subtitle' && stream.IsTextSubtitleStream) {
             let subtitleParams = utils.paramsToString({
               ApiKey: service.access_token
             });
-            subtitles.push({
+            let subIdx = typeof stream.Index !== 'undefined' ? stream.Index : j;
+            let subObj = {
               title: stream.DisplayTitle || stream.Title,
-              url: `${this.api.host}/Videos/${id}/${source.Id}/Subtitles/${j}/Stream.${service.subtitle_format || 'srt'}?${subtitleParams}`,
+              url: `${this.api.host}/Videos/${id}/${source.Id}/Subtitles/${subIdx}/Stream.${service.subtitle_format || 'srt'}?${subtitleParams}`,
               language: stream.Language,
               source: defaultSubtitleSource,
-            });
+            };
+            subtitles.push(subObj);
+            if (stream.IsExternal) {
+              extSubtitles.push(subObj);
+            }
           }
         });
+
+        // Direct Play <=1080p HEVC (8-bit/10-bit, via Movian HEVC Cell SPU decoder)
+        // and <=1080p 8-bit H.264/MPEG4/MPEG2 in standard containers.
+        // 4K/2160p, Hi10P H.264, AV1/VP9 safely fall back to 1080p HLS transcoding.
+        if (!directPlay && videoStream) {
+          var vc = (videoStream.Codec || '').toLowerCase();
+          var vw = videoStream.Width || 0;
+          var vh = videoStream.Height || 0;
+          var vbd = videoStream.BitDepth || 8;
+          var ct = (source.Container || '').toLowerCase();
+          var okContainer = ct.indexOf('mkv') > -1
+            || ct.indexOf('matroska') > -1
+            || ct.indexOf('mp4') > -1
+            || ct.indexOf('m4v') > -1
+            || ct.indexOf('mov') > -1
+            || ct.indexOf('ts') > -1
+            || ct.indexOf('avi') > -1
+            || ct.indexOf('flv') > -1;
+          var okHevc = (vc === 'hevc' || vc === 'h265') && vbd <= 10;
+          var okH264 = (vc === 'h264' || vc === 'avc' || vc === 'mpeg4' || vc === 'mpeg2video') && vbd <= 8;
+          if (okContainer && vw > 0 && vw <= 1920 && vh > 0 && vh <= 1080 && (okHevc || okH264)) {
+            directPlay = {
+              id: source.Id || id,
+              ext: ct.indexOf('matroska') > -1 ? 'mkv' : (ct.split(',')[0] || 'mkv'),
+            };
+          }
+        }
       }
     });
 
-    // popup.notify(JSON.stringify(media), 3);
+    var url;
+    var sourceEntry;
+    if (directPlay) {
+      url = `${this.api.host}/Videos/${id}/stream?` + utils.paramsToString({
+        Static: true,
+        MediaSourceId: directPlay.id,
+        ApiKey: service.access_token,
+      });
+      sourceEntry = {
+        url: url,
+        extension: directPlay.ext,
+      };
+    } else {
+      url = `${this.api.host}/Videos/${id}/master.m3u8`;
+      var params = {
+        ApiKey: service.access_token,
+        static: false,
+        VideoCodec: ['h264'].join(','),
+        VideoBitrate: bitrate > 20000000 ? 20000000 : bitrate,
+        AudioCodec: ['aac', 'opus', 'flac'].join(','),
+        MediaSourceId: id,
+        RequireAvc: false,
+        EnableAudioVbrEncoding: false,
+        TranscodingMaxAudioChannels: 2,
+        MinSegments: 1,
+        BreakOnNonKeyFrames: true,
+        'hevc-level': 120,
+        'hevc-videobitdepth': 10,
+        'h264-profile': ['high', 'main', 'baseline', 'constrainedbaseline'].join(','),
+        'h264-rangetype': 'SDR',
+        'h264-level': 52,
+        'h264-deinterlace': true
+      };
 
+      atrack = parseInt(atrack);
+      if (atrack > 0)
+        params.AudioStreamIndex = atrack;
 
-    var url = `${this.api.host}/Videos/${id}/master.m3u8`;
-    var params = {
-      ApiKey: service.access_token,
-      static: false,
-      VideoCodec: ['h264'].join(','),
-      // VideoCodec: 'av1,h264,vp9',
-      // VideoCodec: 'mkv',
-      // VideoCodec: 'mp4',
+      // Video won't be shown on PS3 if resolution is higher than 1080p
+      if (Utils.isPS3()) {
+        params.maxWidth = 1920;
+        params.maxHeight = 1080;
+      }
 
-      VideoBitrate: bitrate,
-      AudioCodec: ['aac', 'opus', 'flac'].join(','),
-      // AudioCodec: 'mp3',
-      MediaSourceId: id,
-      RequireAvc: false,
-      EnableAudioVbrEncoding: false,
-      TranscodingMaxAudioChannels: 2,
-      // SegmentContainer: 'mp4',
-      MinSegments: 1,
-      BreakOnNonKeyFrames: true,
-      'hevc-level': 120,
-      'hevc-videobitdepth': 8,
-      'h264-profile': ['high', 'main', 'baseline', 'constrainedbaseline'].join(','),
-      'h264-rangetype': 'SDR',
-      'h264-level': 52,
-      'h264-deinterlace': true
-    };
-
-    atrack = parseInt(atrack);
-    if (atrack > 0)
-      params.AudioStreamIndex = atrack;
-
-    // Video won't be shown on PS3 if resolution is higher than 1080p
-    if (Utils.isPS3()) {
-      params.maxWidth = 1920;
-      params.maxHeight = 1080;
+      url = url + '?' + utils.paramsToString(params);
+      sourceEntry = {
+        url: url,
+        extension: 'm3u8',
+        mimetype: 'hls',
+        mime: 'hls'
+      };
     }
-
-    url = url + '?' + utils.paramsToString(params);
-    // popup.notify(url, 3);
 
     var videoParams = {
       title: media.Name,
       icon: this.api.getMediaLogo(id),
       canonicalUrl: url,
-      sources: [{
-        url: url,
-        // mimetype: 'mkv'
-        extension: 'm3u8',
-        mimetype: 'hls',
-        mime: 'hls'
-      }],
+      sources: [sourceEntry],
       no_subtitle_scan: true,
       no_fs_scan: true,
-      subtitles: subtitles,
+      subtitles: directPlay ? extSubtitles : subtitles,
     }
     if (typeof media.ProviderIds !== 'undefined' && typeof media.ProviderIds.Imdb !== 'undefined') {
       videoParams.imdbid = media.ProviderIds.Imdb;

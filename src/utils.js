@@ -47,7 +47,9 @@ class Utils {
 
   static isPS3() {
     return service.ps3_compatibility
-      || typeof Core.storagePath !== 'undefined' && Core.storagePath.indexOf('/dev_hdd0/game/HTSS00003/') === 0;
+      || (typeof Core.storagePath !== 'undefined'
+        && (Core.storagePath.indexOf('/dev_hdd0/game/HTSS00003/') === 0
+          || Core.storagePath.indexOf('/dev_hdd0/game/HTSS00005/') === 0));
   }
 
   getOptimalBitrate = function (maxBitrate) {
@@ -56,7 +58,7 @@ class Utils {
 
   // TODO: Handle releasese from Ko-fi
   static getLatestPlugin() {
-    return 'https://github.com/LouisMarotta/m7-jellyfin/releases/latest/download/jellyfin.zip';
+    return 'https://github.com/liujiny/m7-jellyfin/releases/latest/download/jellyfin.zip';
   }
 
   ticksToDate(input = 0) {
