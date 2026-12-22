@@ -475,8 +475,9 @@ class View {
 
     var sources = media.MediaSources ?? [];
     sources.forEach((source) => {
-      if (source.VideoType == "VideoFile") {
-        bitrate = source.Bitrate;
+      if (source.VideoType == "VideoFile" || source.VideoType == "BluRay") {
+        var isBluRayFolder = source.VideoType == "BluRay";
+        bitrate = source.Bitrate || bitrate;
 
         var videoStream = null;
         var streams = source.MediaStreams ?? [];
@@ -504,8 +505,28 @@ class View {
                 extSubtitles.push(subObj);
               }
             } else {
+              // Jellyfin 10.x BDMV scanning can omit the embedded AC-3 5.1 core
+              // sharing a TrueHD/Atmos PID, shifting FFmpeg's -filter_complex
+              // subtitle index up by 1 per affected track.
+              let bdCoreOffset = 0;
+              if (isBluRayFolder) {
+                for (let k = 0; k < streams.length; k++) {
+                  let s = streams[k];
+                  let sIdx = typeof s.Index !== 'undefined' ? s.Index : k;
+                  if (sIdx >= subIdx) break;
+                  let sc = (s.Codec || '').toLowerCase();
+                  if (s.Type === 'Audio' && (sc === 'truehd' || sc === 'atmos')) {
+                    let next = streams[k + 1];
+                    let nc = next ? (next.Codec || '').toLowerCase() : '';
+                    let nch = next ? (next.Channels || 0) : 0;
+                    if (!(next && next.Type === 'Audio' && nc === 'ac3' && nch >= 6)) {
+                      bdCoreOffset += 1;
+                    }
+                  }
+                }
+              }
               bitmapSubtitles.push({
-                index: subIdx,
+                index: subIdx + bdCoreOffset,
                 language: (stream.Language || '').toLowerCase(),
                 title: (stream.DisplayTitle || stream.Title || '').toLowerCase(),
                 isDefault: !!stream.IsDefault,
@@ -516,8 +537,8 @@ class View {
 
         // Direct Play <=1080p HEVC (8-bit/10-bit, via Movian HEVC Cell SPU decoder)
         // and <=1080p 8-bit H.264/MPEG4/MPEG2 in standard containers.
-        // 4K/2160p, Hi10P H.264, AV1/VP9 safely fall back to 1080p HLS transcoding.
-        if (!directPlay && videoStream) {
+        // Blu-ray folders (BDMV), 4K/2160p, Hi10P H.264, AV1/VP9 fall back to 1080p HLS.
+        if (!isBluRayFolder && !directPlay && videoStream) {
           var vc = (videoStream.Codec || '').toLowerCase();
           var vw = videoStream.Width || 0;
           var vh = videoStream.Height || 0;
@@ -544,6 +565,7 @@ class View {
     });
 
     var url;
+    var canonicalUrl;
     var sourceEntry;
     if (directPlay) {
       url = `${this.api.host}/Videos/${id}/stream?` + utils.paramsToString({
@@ -551,6 +573,7 @@ class View {
         MediaSourceId: directPlay.id,
         ApiKey: service.access_token,
       });
+      canonicalUrl = url;
       sourceEntry = {
         url: url,
         extension: directPlay.ext,
@@ -612,6 +635,10 @@ class View {
         params.maxHeight = 1080;
       }
 
+      // Keep canonicalUrl stable (no PlaySessionId) so Movian resume positions work;
+      // attach a unique PlaySessionId only to the actual HLS source URL to avoid stale transcode cache.
+      canonicalUrl = url + '?' + utils.paramsToString(params);
+      params.PlaySessionId = Date.now().toString(36) + Math.floor(Math.random() * 1e6).toString(36);
       url = url + '?' + utils.paramsToString(params);
       sourceEntry = {
         url: url,
@@ -624,7 +651,7 @@ class View {
     var videoParams = {
       title: media.Name,
       icon: this.api.getMediaLogo(id),
-      canonicalUrl: url,
+      canonicalUrl: canonicalUrl,
       sources: [sourceEntry],
       no_subtitle_scan: true,
       no_fs_scan: true,
